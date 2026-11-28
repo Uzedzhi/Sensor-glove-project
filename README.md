@@ -1,15 +1,13 @@
 # Сенсорная перчатка
 
-[Qt Workbench](desktop/README.md) — одно C++17 / Qt 6 приложение для просмотра
-данных, управления курсором и настройки жестов. [Прошивка](firmware/README.md) —
-ESP-IDF на XIAO ESP32-C3, BNO055 и четыре Flex на D0–D3. Передача — USB.
+в firmware - реализация драйвера для считывания данных с BNO
+в desktop - графическая оболочка на Qt для управления курсором, натсройки жестов и просмотра данных.
+Сборка обоих проектов из корня (нужны Qt 6, CMake, Ninja и установленный ESP-IDF):
 
 ```bash
-cmake -S desktop -B desktop/build
-cmake --build desktop/build -j4
-./desktop/build/glove-workbench --dry-run
+source ~/esp/esp-idf/export.sh
+make all # собрать desktop и firmware
+make flash PORT=/dev/ttyACM0 # загрузка на ESP 
+make monitor # просмотр данных с драйвера
+./bin/glove-workbench
 ```
-
-Подробности переработки и проверки: [QT_REWRITE.md](desktop/QT_REWRITE.md).
-
-Общее описание проекта: [PP (1).pdf](PP%20(1).pdf).
