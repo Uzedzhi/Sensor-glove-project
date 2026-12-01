@@ -16,7 +16,7 @@ constexpr double ReleaseThreshold = 40.0;
 constexpr qint64 SampleTimeoutMs = 250;
 constexpr qint64 WarmupMs = 1000;
 constexpr int ReconnectMs = 1000;
-constexpr int DoubleClickMs = 80;
+constexpr int ClickIntervalMs = 80;
 } // namespace
 
 // Из служебных логов ничего не извлекаем. Проверяем строку один раз здесь,
@@ -181,10 +181,10 @@ Glove::Glove(bool dryRun, QObject* parent) : QObject(parent), mouse_(dryRun) {
     connect(&maintenance_, &QTimer::timeout, this, &Glove::Tick);
     maintenance_.start(20);
 
-    // Второй клик выполняется отдельным событием Qt, без sleep в потоке окна.
-    doubleClick_.setSingleShot(true);
-    doubleClick_.setTimerType(Qt::PreciseTimer);
-    connect(&doubleClick_, &QTimer::timeout, this, &Glove::RunClicks);
+    // Таймер разносит клики по времени, не блокируя приём данных и окно.
+    clickTimer_.setSingleShot(true);
+    clickTimer_.setTimerType(Qt::PreciseTimer);
+    connect(&clickTimer_, &QTimer::timeout, this, &Glove::RunClicks);
 }
 
 void Glove::ConnectPort(const QString& path) {
@@ -371,16 +371,11 @@ void Glove::Tick() {
         rateSamples_ = live_.samples;
         rateAt_ = now;
     }
-
-    RunClicks();
 }
 
 void Glove::ResetFinger(int index) {
     fingers_[index] = {};
 
-    // Если отменяется текущий double click, следующий жест уже может идти сразу.
-    if (!clicks_.empty() && clicks_.front().finger == index)
-        doubleClick_.stop();
     clicks_.erase(std::remove_if(clicks_.begin(),
                                  clicks_.end(),
                                  [index](const Click& click) { return click.finger == index; }),
@@ -458,29 +453,25 @@ void Glove::ProcessFlex(qint64 now) {
 
 void Glove::RunClicks() {
     ExpireSamples(Now());
-    if (doubleClick_.isActive())
+    if (clicks_.empty() || clickTimer_.isActive())
         return;
 
-    // Очередь хранит целые действия: другой палец не вклинится между двумя
-    // частями double click. У обычного клика действие заканчивается сразу.
-    while (!clicks_.empty()) {
-        auto& click = clicks_.front();
-        const auto action = click.action == DoubleClick ? LeftClick : click.action;
-
-        mouse_.Click(action);
-        if (!mouse_.Available()) {
-            Enable(false);
-            ResetGestures();
-            return;
-        }
-        emit Clicked(action);
-
-        if (click.action == DoubleClick && !click.second) {
-            click.second = true;
-            doubleClick_.start(DoubleClickMs);
-            return;
-        }
-
-        clicks_.pop_front();
+    // За один вызов отдаём один клик, даже если несколько пальцев
+    // подтвердили сгиб в одном отсчёте. Двойной остаётся в начале очереди.
+    auto& click = clicks_.front();
+    const auto action = click.action == DoubleClick ? LeftClick : click.action;
+    mouse_.Click(action);
+    if (!mouse_.Available()) {
+        Enable(false);
+        ResetGestures();
+        return;
     }
+
+    if (click.action == DoubleClick && !click.second)
+        click.second = true;
+    else
+        clicks_.pop_front();
+
+    clickTimer_.start(ClickIntervalMs);
+    emit Clicked(action);
 }

@@ -113,7 +113,7 @@ private:
     QSerialPort serial_;
     QElapsedTimer clock_;
     QTimer maintenance_;
-    QTimer doubleClick_;
+    QTimer clickTimer_;
     QString wantedPort_;
     QString error_;
     qint64 retryAt_ = 0;
