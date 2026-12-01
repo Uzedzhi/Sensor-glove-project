@@ -8,6 +8,8 @@
 
 namespace {
 constexpr double DegreesPerRadian = 180.0 / M_PI;
+constexpr double MaxMotionStepDegrees = 30.0;
+constexpr double OrientationSmoothingSeconds = .035;
 constexpr double PressThreshold = 70.0;
 constexpr double ReleaseThreshold = 40.0;
 
@@ -105,7 +107,7 @@ QPointF Motion(QQuaternion previous,
 
     const double sineHalf = delta.vector().length();
     const double angleDegrees = 2 * std::atan2(sineHalf, delta.scalar()) * DegreesPerRadian;
-    if (angleDegrees > 30)
+    if (angleDegrees > MaxMotionStepDegrees)
         return {}; // Резкий скачок датчика не двигает курсор.
 
     // У вектора кватерниона длина sin(angle/2). Превращаем его компоненты
@@ -320,8 +322,18 @@ void Glove::Receive(const Sample& sample, qint64 now) {
         warmupAt_ = now;
     }
 
-    if (live_.enabled && previous_) {
-        const auto movement = Motion(*previous_, sample.rotation, *reference_, dt, settings_);
+    // Проверяем скачок по сырым отсчётам, чтобы сглаживание не превратило
+    // его в серию мелких движений. После скачка начинаем фильтр заново.
+    const auto minDot = std::cos(MaxMotionStepDegrees / (2 * DegreesPerRadian));
+    const auto dot = std::abs(QQuaternion::dotProduct(live_.rotation, sample.rotation));
+    auto filtered = sample.rotation;
+    if (previous_ && dot >= minDot) {
+        const auto weight = -std::expm1(-dt / OrientationSmoothingSeconds);
+        filtered = QQuaternion::slerp(*previous_, sample.rotation, weight).normalized();
+    }
+
+    if (live_.enabled && previous_ && dot >= minDot) {
+        const auto movement = Motion(*previous_, filtered, *reference_, dt, settings_);
         const auto step = mouse_.Move(movement);
         if (mouse_.Available()) {
             live_.total += step;
@@ -334,8 +346,8 @@ void Glove::Receive(const Sample& sample, qint64 now) {
         }
     }
 
-    // Сохраняем предыдущую ориентацию даже на паузе; Enable сбросит только шаг.
-    previous_ = sample.rotation;
+    // Для следующего шага храним сглаженную ориентацию, для окна — сырую.
+    previous_ = filtered;
     previousDevice_ = sample.deviceMs;
     live_.rotation = sample.rotation;
     live_.angles = Angles(reference_->conjugated() * sample.rotation);
