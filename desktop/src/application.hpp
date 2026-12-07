@@ -4,6 +4,7 @@
 #include "glove.hpp"
 
 class QCheckBox;
+class QCloseEvent;
 class QComboBox;
 class QDoubleSpinBox;
 class QLabel;
@@ -18,6 +19,9 @@ class Application : public QMainWindow {
 public:
     Application(QString profile, bool dryRun);
     void ConnectGlove();
+
+protected:
+    void closeEvent(QCloseEvent* event) override;
 
 private:
     void BuildFingers(QVBoxLayout* layout, const Settings& settings);

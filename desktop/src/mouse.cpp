@@ -88,12 +88,13 @@ QPoint Mouse::Move(QPointF delta) {
     return step;
 }
 
-// Клик — полное нажатие и отпускание, а не удержание кнопки.
-void Mouse::Click(Action action) {
+void Mouse::SetButton(Action action, bool pressed) {
     const int code = action == RightClick ? BTN_RIGHT : action == MiddleClick ? BTN_MIDDLE : BTN_LEFT;
+    Emit(EV_KEY, code, pressed);
+    Emit(EV_SYN, SYN_REPORT, 0);
+}
 
-    for (int pressed : {1, 0}) {
-        Emit(EV_KEY, code, pressed);
-        Emit(EV_SYN, SYN_REPORT, 0);
-    }
+void Mouse::Click(Action action) {
+    SetButton(action, true);
+    SetButton(action, false);
 }

@@ -3,16 +3,23 @@
 #include <algorithm>
 #include <utility>
 
+#include <QAction>
+#include <QApplication>
 #include <QCheckBox>
+#include <QCloseEvent>
 #include <QComboBox>
 #include <QDoubleSpinBox>
 #include <QHeaderView>
 #include <QLabel>
+#include <QMenu>
+#include <QMenuBar>
 #include <QPainter>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSpinBox>
 #include <QStatusBar>
+#include <QStyle>
+#include <QSystemTrayIcon>
 #include <QTableWidget>
 #include <QVBoxLayout>
 
@@ -51,6 +58,26 @@ Application::Application(QString profile, bool dryRun) : profile_(std::move(prof
 
     setWindowTitle("Перчатка бесконечности");
     resize(1000, 760);
+
+    auto* quit = new QAction("Выход", this);
+    quit->setObjectName("quit");
+    connect(quit, &QAction::triggered, this, [this] {
+        glove_.Disconnect();
+        QApplication::quit();
+    });
+    menuBar()->addAction(quit);
+
+    auto* tray = new QSystemTrayIcon(style()->standardIcon(QStyle::SP_ComputerIcon), this);
+    auto* trayMenu = new QMenu(this);
+    trayMenu->addAction("Открыть", this, [this] {
+        showNormal();
+        raise();
+        activateWindow();
+    });
+    trayMenu->addAction(quit);
+    tray->setContextMenu(trayMenu);
+    tray->setToolTip(windowTitle());
+    tray->show();
 
     auto* content = new QWidget;
     auto* layout  = new QVBoxLayout(content);
@@ -96,6 +123,15 @@ Application::Application(QString profile, bool dryRun) : profile_(std::move(prof
     UpdateTelemetry();
 }
 
+void Application::closeEvent(QCloseEvent* event) {
+    // Сохраняем окно и Glove в том же цикле обработки данных.
+    event->ignore();
+    if (QSystemTrayIcon::isSystemTrayAvailable())
+        hide();
+    else
+        showMinimized();
+}
+
 // Порт меняется только в config.hpp. Main вызывает этот же метод при запуске.
 void Application::ConnectGlove() {
     glove_.ConnectPort(Config::SerialPort);
@@ -112,7 +148,8 @@ void Application::BuildFingers(QVBoxLayout* layout, const Settings& settings) {
         fingers_->setItem(i, 2, new QTableWidgetItem("—"));
 
         actions_[i] = new QComboBox;
-        actions_[i]->addItems({"None", "ЛКМ", "ПКМ", "СКМ", "Двойной ЛКМ"});
+        actions_[i]->addItems({"None", "ЛКМ", "ПКМ", "СКМ", "Двойной ЛКМ", "Пауза движения"});
+        actions_[i]->setToolTip("ЛКМ и ПКМ удерживаются, пока палец согнут");
         actions_[i]->setCurrentIndex(settings.fingers[i].action);
         fingers_->setCellWidget(i, 1, actions_[i]);
 
@@ -235,6 +272,9 @@ void Application::UpdateTelemetry() {
         telemetry_->setText("BNO055: нет данных");
     } else {
         QStringList readings;
+        if (live.enabled && live.motionHeld)
+            readings << "Движение приостановлено жестом";
+
         const auto& rotation = live.rotation;
         const auto& angles = live.angles;
         const auto& calibration = live.calibration;

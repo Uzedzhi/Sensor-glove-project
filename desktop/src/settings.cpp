@@ -1,7 +1,6 @@
 #include "settings.hpp"
 
 #include <algorithm>
-#include <cmath>
 
 #include <QDir>
 #include <QFile>
@@ -11,9 +10,9 @@
 #include <QSaveFile>
 #include <QStandardPaths>
 
-// Слишком близкие точки усиливают шум ADC при переводе в проценты.
+// Совпадающие точки дают нулевой диапазон для вычисления процента.
 bool Calibrated(const Finger& finger) {
-    return finger.straight >= 0 && finger.bent >= 0 && std::abs(finger.bent - finger.straight) >= 32;
+    return finger.straight >= 0 && finger.bent >= 0 && finger.straight != finger.bent;
 }
 
 // Формула работает и для делителя, у которого raw уменьшается при сгибании.

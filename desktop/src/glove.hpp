@@ -43,6 +43,9 @@ struct Live {
     double rate = 0;
 
     bool enabled = false;
+    bool motionHeld = false;
+    bool leftHeld = false;
+    bool rightHeld = false;
     QPoint total;
 };
 
@@ -86,9 +89,11 @@ private:
     void ExpireSamples(qint64 now);
     void ResetInput();
     void ResetMotion();
+    void SyncHolds();
     void ResetFinger(int index);
     void ResetGestures();
     void ProcessFlex(qint64 now);
+    void ProcessFinger(int index, qint64 now);
     void RunClicks();
 
     // На старте сначала ждём разгибание. После сгиба снова ждём разгибание:
@@ -98,6 +103,7 @@ private:
         qint64 previousAt = -1;
         qint64 candidateAt = -1;
         bool armed = false;
+        Action hold = None;
     };
 
     struct Click {

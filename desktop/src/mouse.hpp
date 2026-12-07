@@ -21,6 +21,7 @@ public:
     QString Error() const { return error_; }
 
     QPoint Move(QPointF delta);
+    void SetButton(Action action, bool pressed);
     void Click(Action action);
 
     void Reset() { remainder_ = {}; }

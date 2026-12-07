@@ -19,14 +19,17 @@ enum Action {
     LeftClick,
     RightClick,
     MiddleClick,
-    DoubleClick
+    DoubleClick,
+    HoldMotion
 };
 
-// Порядок элементов совпадает с enum и порядком пальцев в пакете ESP.
+// Порядок вариантов совпадает с enum.
 inline const QStringList PlaneNames{"XY", "XZ", "YZ", "None"};
-inline const QStringList ActionNames{"none", "left_click", "right_click", "middle_click", "double_click"};
+inline const QStringList ActionNames{"none", "left_click", "right_click", "middle_click", "double_click", "hold_motion"};
+
+// Исторические имена каналов D0–D3 в USB и ключах JSON-профиля.
 inline const QStringList FingerNames{"thumb", "index", "middle", "ring"};
-inline const QStringList FingerLabels{"Большой", "Указательный", "Средний", "Безымянный"};
+inline const QStringList FingerLabels{"Безымянный", "Указательный", "Средний", "Большой"};
 
 struct Axis {
     Plane plane = XY;
@@ -46,10 +49,12 @@ struct GestureTuning {
     int releaseMs = Config::ReleaseMs;
     int medianWindow = Config::MedianWindow;
     int maxGapMs = Config::MaxSampleGapMs;
+    int holdPressMs = Config::HoldPressMs;
 
     bool operator==(const GestureTuning& other) const {
         return pressMs == other.pressMs && releaseMs == other.releaseMs &&
-               medianWindow == other.medianWindow && maxGapMs == other.maxGapMs;
+               medianWindow == other.medianWindow && maxGapMs == other.maxGapMs &&
+               holdPressMs == other.holdPressMs;
     }
 };
 

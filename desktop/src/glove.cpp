@@ -270,6 +270,7 @@ void Glove::Apply(const Settings& settings) {
     }
 
     settings_ = settings;
+    SyncHolds();
 
     // Новые gain/плоскости/ускорение не должны применяться к старому шагу.
     // Опора остаётся прежней; очередь неизменённых жестов тоже сохраняется.
@@ -332,7 +333,7 @@ void Glove::Receive(const Sample& sample, qint64 now) {
         filtered = QQuaternion::slerp(*previous_, sample.rotation, weight).normalized();
     }
 
-    if (live_.enabled && previous_ && dot >= minDot) {
+    if (live_.enabled && !live_.motionHeld && previous_ && dot >= minDot) {
         const auto movement = Motion(*previous_, filtered, *reference_, dt, settings_);
         const auto step = mouse_.Move(movement);
         if (mouse_.Available()) {
@@ -373,6 +374,42 @@ void Glove::Tick() {
     }
 }
 
+void Glove::SyncHolds() {
+    const auto held = [this](Action action) {
+        return std::any_of(fingers_.begin(), fingers_.end(), [action](const Filter& finger) {
+            return finger.hold == action;
+        });
+    };
+
+    // Сверяем кнопки после обработки всех пальцев из одного отсчёта.
+    // Если кнопку всё ещё держит другой палец, отпускать её не нужно.
+    const bool left = held(LeftClick);
+    const bool right = held(RightClick);
+    if (left != live_.leftHeld)
+        mouse_.SetButton(LeftClick, left);
+    if (right != live_.rightHeld)
+        mouse_.SetButton(RightClick, right);
+
+    const bool available = mouse_.Available();
+    live_.leftHeld = available && left;
+    live_.rightHeld = available && right;
+    if (!available) {
+        fingers_ = {};
+        clicks_.clear();
+        clickTimer_.stop();
+        Enable(false);
+    }
+
+    const bool motionHeld = held(HoldMotion);
+    if (live_.motionHeld == motionHeld)
+        return;
+
+    // После паузы первый отсчёт задаёт новую базу для следующего шага.
+    live_.motionHeld = motionHeld;
+    previous_.reset();
+    mouse_.Reset();
+}
+
 void Glove::ResetFinger(int index) {
     fingers_[index] = {};
 
@@ -383,76 +420,119 @@ void Glove::ResetFinger(int index) {
 }
 
 void Glove::ResetGestures() {
-    for (int i = 0; i < 4; ++i)
-        ResetFinger(i);
+    fingers_ = {};
+    clicks_.clear();
+    clickTimer_.stop();
+    SyncHolds();
 }
 
 void Glove::ProcessFlex(qint64 now) {
     if (!mouse_.Available())
         return;
 
-    const auto& tuning = settings_.tuning;
-
+    // Пауза имеет приоритет над любым действием из этого отсчёта.
+    const bool wasPaused = live_.motionHeld;
+    bool paused = false;
     for (int i = 0; i < 4; ++i) {
-        auto& filter = fingers_[i];
-        const auto& finger = settings_.fingers[i];
-        const double bend = BendPercent(live_.raw[i], finger);
-
-        // BendPercent возвращает -1 при ошибке ADC или незаданной калибровке.
-        if (finger.action == None || bend < 0) {
-            ResetFinger(i);
-            continue;
-        }
-
-        // Пропуск samples не подтверждает удержание. При коротком разрыве
-        // сохраняем защёлкнутую фазу, но заново собираем медиану и выдержку.
-        if (filter.previousAt >= 0 && now - filter.previousAt > tuning.maxGapMs) {
-            filter.values.clear();
-            filter.candidateAt = -1;
-        }
-        filter.previousAt = now;
-
-        filter.values.push_back(bend);
-        const auto window = static_cast<std::size_t>(tuning.medianWindow);
-        if (filter.values.size() > window)
-            filter.values.pop_front();
-        if (filter.values.size() < window)
-            continue;
-
-        auto sorted = filter.values;
-        std::sort(sorted.begin(), sorted.end());
-        const double median = sorted[window / 2];
-
-        // У готового пальца ждём сгиб >=70%, у остальных — разгибание <=40%.
-        // Для разгибания проверяем и raw: короткий высокий выброс не перевооружит жест.
-        const bool pressing = filter.armed;
-        const bool candidate =
-            pressing ? median >= PressThreshold : median <= ReleaseThreshold && bend <= ReleaseThreshold;
-        if (!candidate) {
-            filter.candidateAt = -1;
-            continue;
-        }
-
-        if (filter.candidateAt < 0)
-            filter.candidateAt = now;
-        const int confirmationMs = pressing ? tuning.pressMs : tuning.releaseMs;
-        if (now - filter.candidateAt < confirmationMs)
-            continue;
-
-        filter.candidateAt = -1;
-        filter.armed = !pressing;
-
-        if (pressing) {
-            if (clicks_.size() < 16)
-                clicks_.push_back({i, finger.action});
+        if (settings_.fingers[i].action == HoldMotion) {
+            ProcessFinger(i, now);
+            paused |= fingers_[i].hold == HoldMotion;
         }
     }
 
+    if (paused && !wasPaused) {
+        for (int i = 0; i < 4; ++i) {
+            if (settings_.fingers[i].action != HoldMotion)
+                fingers_[i] = {};
+        }
+        clicks_.clear();
+        clickTimer_.stop();
+    }
+
+    // На отсчёте выхода из паузы тоже не обрабатываем остальные пальцы.
+    // Со следующего отсчёта они заново ждут подтверждённого разгибания.
+    if (!paused && !wasPaused) {
+        for (int i = 0; i < 4; ++i) {
+            if (settings_.fingers[i].action != HoldMotion)
+                ProcessFinger(i, now);
+        }
+    }
+
+    SyncHolds();
     RunClicks();
+}
+
+void Glove::ProcessFinger(int index, qint64 now) {
+    auto& filter = fingers_[index];
+    const auto& finger = settings_.fingers[index];
+    const auto& tuning = settings_.tuning;
+    const double bend = BendPercent(live_.raw[index], finger);
+
+    // BendPercent возвращает -1 при ошибке ADC или незаданной калибровке.
+    if (finger.action == None || bend < 0) {
+        ResetFinger(index);
+        return;
+    }
+
+    // Пропуск samples не подтверждает удержание. При коротком разрыве
+    // сохраняем защёлкнутую фазу, но заново собираем медиану и выдержку.
+    if (filter.previousAt >= 0 && now - filter.previousAt > tuning.maxGapMs) {
+        filter.values.clear();
+        filter.candidateAt = -1;
+    }
+    filter.previousAt = now;
+
+    filter.values.push_back(bend);
+    const auto window = static_cast<std::size_t>(tuning.medianWindow);
+    if (filter.values.size() > window)
+        filter.values.pop_front();
+    if (filter.values.size() < window)
+        return;
+
+    auto sorted = filter.values;
+    std::sort(sorted.begin(), sorted.end());
+    const double median = sorted[window / 2];
+
+    // У готового пальца ждём сгиб >=70%, у остальных — разгибание <=40%.
+    // Для разгибания проверяем и raw: короткий высокий выброс не перевооружит жест.
+    const bool pressing = filter.armed;
+    const bool candidate =
+        pressing ? median >= PressThreshold : median <= ReleaseThreshold && bend <= ReleaseThreshold;
+    if (!candidate) {
+        filter.candidateAt = -1;
+        return;
+    }
+
+    if (filter.candidateAt < 0)
+        filter.candidateAt = now;
+    const bool buttonHold = finger.action == LeftClick || finger.action == RightClick;
+    const int pressMs = buttonHold ? tuning.holdPressMs : tuning.pressMs;
+    const int confirmationMs = pressing ? pressMs : tuning.releaseMs;
+    if (now - filter.candidateAt < confirmationMs)
+        return;
+
+    filter.candidateAt = -1;
+    filter.armed = !pressing;
+
+    if (finger.action == HoldMotion || buttonHold) {
+        filter.hold = pressing ? finger.action : None;
+    } else if (pressing && clicks_.size() < 16) {
+        clicks_.push_back({index, finger.action});
+    }
 }
 
 void Glove::RunClicks() {
     ExpireSamples(Now());
+    if (live_.motionHeld)
+        return;
+
+    // Двойной клик отпустил бы ЛКМ посреди перетаскивания.
+    if (live_.leftHeld) {
+        clicks_.erase(std::remove_if(clicks_.begin(), clicks_.end(),
+                                     [](const Click& click) { return click.action == DoubleClick; }),
+                      clicks_.end());
+    }
+
     if (clicks_.empty() || clickTimer_.isActive())
         return;
 
