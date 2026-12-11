@@ -1,10 +1,12 @@
 #pragma once
 
 #include <array>
+#include <optional>
 
 #include <QStringList>
 
 #include "config.hpp"
+#include "bindings.hpp"
 
 // Плоскость XY означает вращение вокруг Z, XZ — вокруг Y, YZ — вокруг X.
 enum Plane {
@@ -40,7 +42,8 @@ struct Axis {
 struct Finger {
     int straight = -1; // -1 — точка ещё не откалибрована.
     int bent = -1;
-    Action action = None;
+    Action action = None; // Legacy profile import
+    int extended = -1;
 };
 
 // Общие параметры фильтра четырёх пальцев. Все времена — в миллисекундах.
@@ -66,11 +69,14 @@ struct Settings {
 
     std::array<Finger, 4> fingers{};
     GestureTuning tuning;
+    std::optional<Bindings> bindings;
 };
 
 bool Calibrated(const Finger& finger);
-double BendPercent(int raw, const Finger& finger);
+std::optional<double> BendPercent(int raw, const Finger& finger);
 
 QString ProfilePath();
 Settings LoadSettings(const QString& path, QString& error);
 bool SaveSettings(const QString& path, const Settings& settings, QString& error);
+
+std::optional<Bindings> LoadOrCreateBindings(const QString& profile, const Settings& legacy, QString& error);

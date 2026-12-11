@@ -1,0 +1,20 @@
+{
+    "version": 1,
+    "gestures": [
+        {
+            "name": "ЛАЙК",
+            "pattern": "РССС",
+            "action": {"type": "command", "program": "mpv", "args": ["--force-window=yes", "--", "/home/uzedzhi-user/купи мне пива.mp4"]}
+        },
+        {
+            "name": "ФАК",
+            "pattern": "ССХС",
+            "action": {"type": "command", "program": "mpv", "args": ["--no-video", "--force-window=no", "--audio-display=no", "--", "/home/uzedzhi-user/Downloads/f-you_jYnO3N3.mp3"]}
+        },
+        {
+            "name": "Прокрутка",
+            "pattern": "ХПСС",
+            "action": {"type": "hold_scroll"}
+        }
+    ]
+}

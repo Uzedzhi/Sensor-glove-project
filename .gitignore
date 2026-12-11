@@ -12,6 +12,7 @@
 /firmware/.cache/*
 /desktop/build/
 /desktop/.cache/
+/desktop/src/config.local.hpp
 /desktop/tests/
 /desktop/specs/
 /.vscode/*

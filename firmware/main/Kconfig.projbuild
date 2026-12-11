@@ -32,3 +32,19 @@ menu "BNO055 settings"
             Reports polling rate, read/log duration and schedule overruns.
 
 endmenu
+
+menu "Glove wireless"
+
+    config GLOVE_BLE_NAME
+        string "Bluetooth name"
+        default "Glove"
+
+    config GLOVE_BLE_PASSKEY
+        int "Six-digit pairing code (0 disables wireless)"
+        range 0 999999
+        default 0
+        help
+            Set a private six-digit code (100000–999999) before flashing.
+            The board can send BLE telemetry or create its own Wi-Fi network.
+
+endmenu

@@ -1,10 +1,13 @@
 #include "glove.hpp"
+#include "../../common/radio_protocol.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 
 #include <QRegularExpression>
+#include <QJsonArray>
+#include <QProcess>
 
 namespace {
 constexpr double DegreesPerRadian = 180.0 / M_PI;
@@ -16,7 +19,7 @@ constexpr double ReleaseThreshold = 40.0;
 constexpr qint64 SampleTimeoutMs = 250;
 constexpr qint64 WarmupMs = 1000;
 constexpr int ReconnectMs = 1000;
-constexpr int ClickIntervalMs = 80;
+
 } // namespace
 
 // Из служебных логов ничего не извлекаем. Проверяем строку один раз здесь,
@@ -201,9 +204,67 @@ void Glove::ConnectPort(const QString& path) {
 void Glove::Disconnect() {
     wantedPort_.clear();
     serial_.close();
+    wirelessConnected_ = false;
+    wirelessTime_.reset();
+    lastWirelessAt_ = -1;
 
     ResetInput();
     error_.clear();
+}
+
+void Glove::SetWirelessConnected(bool connected) {
+    if (connected == wirelessConnected_)
+        return;
+
+    Disconnect();
+    wirelessConnected_ = connected;
+}
+
+bool Glove::ReceiveWireless(const QByteArray& frame, qint64 now) {
+    if (!wirelessConnected_)
+        return false;
+
+    const auto* bytes = reinterpret_cast<const std::uint8_t*>(frame.constData());
+    const auto packet = Radio::Decode(bytes, frame.size());
+    if (!packet)
+        return false;
+
+    if (wirelessTime_) {
+        // Беззнаковая разность корректна и при переходе через ноль.
+        const quint16 delta = packet->timeMs - *wirelessTime_;
+        if (delta == 0 || delta >= 0x8000)
+            return false;
+        wirelessDeviceMs_ += delta;
+    } else {
+        wirelessDeviceMs_ = packet->timeMs;
+    }
+    wirelessTime_ = packet->timeMs;
+
+    if (lastWirelessAt_ >= 0 && now - lastWirelessAt_ > SampleTimeoutMs)
+        ResetInput();
+    lastWirelessAt_ = now;
+
+    // Пауза с этого отсчёта Flex действует и на поворот из того же кадра.
+    Sample flex;
+    flex.orientation = false;
+    flex.raw = packet->flex;
+    Receive(flex, now);
+
+    if (packet->orientation) {
+        const auto& q = packet->quaternion;
+        QQuaternion rotation(q[0] / 16384.0f, q[1] / 16384.0f, q[2] / 16384.0f, q[3] / 16384.0f);
+        const auto length = rotation.length();
+        if (length >= .5f && length <= 1.5f) {
+            Sample sample;
+            sample.rotation = rotation.normalized();
+            sample.deviceMs = wirelessDeviceMs_;
+            for (int i = 0; i < 4; ++i)
+                sample.calibration[i] = (packet->calibration >> (6 - 2 * i)) & 3;
+            Receive(sample, now);
+        }
+    }
+
+    return true;
 }
 
 // Общий сброс для отключения USB, ошибки чтения и перезапуска часов ESP.
@@ -240,6 +301,8 @@ bool Glove::Enable(bool enabled) {
     if (enabled && (!Ready() || !mouse_.Open()))
         return false;
 
+    if (!enabled)
+        ResetGestures();
     live_.enabled = enabled;
     previous_.reset();
     mouse_.Reset();
@@ -257,23 +320,16 @@ void Glove::Recenter() {
 }
 
 void Glove::Apply(const Settings& settings) {
-    const bool tuningChanged = !(settings_.tuning == settings.tuning);
-
-    for (int i = 0; i < 4; ++i) {
-        const auto& oldFinger = settings_.fingers[i];
-        const auto& newFinger = settings.fingers[i];
-        const bool calibrationChanged =
-            oldFinger.straight != newFinger.straight || oldFinger.bent != newFinger.bent;
-
-        if (calibrationChanged || oldFinger.action != newFinger.action || tuningChanged)
-            ResetFinger(i);
-    }
-
+    ResetGestures();
     settings_ = settings;
-    SyncHolds();
-
-    // Новые gain/плоскости/ускорение не должны применяться к старому шагу.
-    // Опора остаётся прежней; очередь неизменённых жестов тоже сохраняется.
+    bindings_ = settings.bindings.value_or(Bindings{});
+    if (!settings.bindings) {
+        for (int i = 0; i < 4; ++i) {
+            const auto action = MouseAction(settings.fingers[i].action);
+            if (!action.isEmpty())
+                bindings_.append({FingerLabels[i], SinglePattern(i, Bend), action});
+        }
+    }
     previous_.reset();
     mouse_.Reset();
 }
@@ -335,11 +391,16 @@ void Glove::Receive(const Sample& sample, qint64 now) {
 
     if (live_.enabled && !live_.motionHeld && previous_ && dot >= minDot) {
         const auto movement = Motion(*previous_, filtered, *reference_, dt, settings_);
-        const auto step = mouse_.Move(movement);
-        if (mouse_.Available()) {
-            live_.total += step;
-            emit Moved(step);
+        if (live_.scrolling) {
+            mouse_.Scroll(movement.y());
         } else {
+            const auto step = mouse_.Move(movement);
+            if (mouse_.Available()) {
+                live_.total += step;
+                emit Moved(step);
+            }
+        }
+        if (!mouse_.Available()) {
             // Ошибку записи обрабатываем там, где произошёл вывод.
             // Ждать очередного периодического Tick для этого не требуется.
             Enable(false);
@@ -361,6 +422,9 @@ void Glove::Tick() {
     const auto now = Now();
     ExpireSamples(now);
 
+    if (deadline_ >= 0 && now >= deadline_)
+        ResolveGestures();
+
     if (!Connected() && !wantedPort_.isEmpty() && now >= retryAt_) {
         const auto path = wantedPort_;
         ConnectPort(path);
@@ -375,183 +439,282 @@ void Glove::Tick() {
 }
 
 void Glove::SyncHolds() {
-    const auto held = [this](Action action) {
-        return std::any_of(fingers_.begin(), fingers_.end(), [action](const Filter& finger) {
-            return finger.hold == action;
-        });
-    };
-
-    // Сверяем кнопки после обработки всех пальцев из одного отсчёта.
-    // Если кнопку всё ещё держит другой палец, отпускать её не нужно.
-    const bool left = held(LeftClick);
-    const bool right = held(RightClick);
+    bool left = false, right = false, pause = false, scroll = false;
+    for (const auto& hold : holds_) {
+        const auto& action = bindings_[hold.binding].action;
+        pause |= action["type"] == "hold_motion";
+        scroll |= action["type"] == "hold_scroll";
+        left |= action["button"] == "left";
+        right |= action["button"] == "right";
+    }
     if (left != live_.leftHeld)
         mouse_.SetButton(LeftClick, left);
     if (right != live_.rightHeld)
         mouse_.SetButton(RightClick, right);
-
-    const bool available = mouse_.Available();
-    live_.leftHeld = available && left;
-    live_.rightHeld = available && right;
-    if (!available) {
-        fingers_ = {};
-        clicks_.clear();
-        clickTimer_.stop();
-        Enable(false);
+    live_.leftHeld = left && mouse_.Available();
+    live_.rightHeld = right && mouse_.Available();
+    if (pause != live_.motionHeld || scroll != live_.scrolling) {
+        live_.motionHeld = pause;
+        live_.scrolling = scroll;
+        previous_.reset();
+        mouse_.Reset();
     }
-
-    const bool motionHeld = held(HoldMotion);
-    if (live_.motionHeld == motionHeld)
-        return;
-
-    // После паузы первый отсчёт задаёт новую базу для следующего шага.
-    live_.motionHeld = motionHeld;
-    previous_.reset();
-    mouse_.Reset();
-}
-
-void Glove::ResetFinger(int index) {
-    fingers_[index] = {};
-
-    clicks_.erase(std::remove_if(clicks_.begin(),
-                                 clicks_.end(),
-                                 [index](const Click& click) { return click.finger == index; }),
-                  clicks_.end());
 }
 
 void Glove::ResetGestures() {
     fingers_ = {};
+    pending_.clear();
+    holds_.clear();
+    deadline_ = -1;
     clicks_.clear();
     clickTimer_.stop();
     SyncHolds();
 }
 
-void Glove::ProcessFlex(qint64 now) {
-    if (!mouse_.Available())
+bool Glove::StillHeld(const Match& match) const {
+    for (int i = 0; i < 4; ++i)
+        if (match.activations[i] && match.activations[i] != fingers_[i].activation)
+            return false;
+    return true;
+}
+
+void Glove::ProcessFinger(int i, qint64 now) {
+    auto& f = fingers_[i];
+    const auto& cal = settings_.fingers[i];
+    const auto& tuning = settings_.tuning;
+    const int raw = live_.raw[i];
+    if (raw < 0 || cal.straight < 0) {
+        f = {};
+        pending_.removeIf([i](const Match& m) { return m.activations[i] != 0; });
+        clicks_.erase(std::remove_if(clicks_.begin(),
+                                     clicks_.end(),
+                                     [i](const Click& click) { return click.channels & (1u << i); }),
+                      clicks_.end());
         return;
+    }
+    if (f.previousAt >= 0 && now - f.previousAt > tuning.maxGapMs) {
+        f.values.clear();
+        f.candidateAt = -1;
+    }
+    f.previousAt = now;
+    f.values.push_back(raw);
+    if (int(f.values.size()) > tuning.medianWindow)
+        f.values.pop_front();
+    if (int(f.values.size()) < tuning.medianWindow)
+        return;
+    auto sorted = f.values;
+    std::sort(sorted.begin(), sorted.end());
+    const int median = sorted[sorted.size() / 2];
+    const auto percent = [&](int value, int endpoint) {
+        if (endpoint < 0 || endpoint == cal.straight)
+            return 0.0;
+        return 100.0 * (value - cal.straight) / (endpoint - cal.straight);
+    };
+    const double bent = percent(median, cal.bent);
+    const double extended = percent(median, cal.extended);
+    QChar target;
+    int delay = tuning.releaseMs;
+    if (!f.direction.isNull()) {
+        const int end = f.direction == Bend ? cal.bent : cal.extended;
+        if (std::max(percent(raw, end), percent(median, end)) > ReleaseThreshold) {
+            f.candidateAt = -1;
+            return;
+        }
+    } else if (!f.armed) {
+        if (std::max({bent, extended, percent(raw, cal.bent), percent(raw, cal.extended)}) >
+            ReleaseThreshold) {
+            f.candidateAt = -1;
+            return;
+        }
+    } else {
+        if (bent >= PressThreshold)
+            target = Bend;
+        else if (extended >= PressThreshold)
+            target = Extend;
+        else {
+            f.candidateAt = -1;
+            return;
+        }
+        int single = FindBinding(bindings_, SinglePattern(i, target));
+        delay = single >= 0 && bindings_[single].action["type"] == "hold_button" ? tuning.holdPressMs
+                                                                                 : tuning.pressMs;
+    }
+    if (target != f.candidate || f.candidateAt < 0) {
+        f.candidate = target;
+        f.candidateAt = now;
+    }
+    if (now - f.candidateAt < delay)
+        return;
+    f.candidateAt = -1;
+    f.direction = target;
+    f.armed = target.isNull();
+    f.activation = f.armed ? 0 : ++sequence_;
+    f.consumed = false;
+}
 
-    // Пауза имеет приоритет над любым действием из этого отсчёта.
+void Glove::ProcessFlex(qint64 now) {
+    if (!mouse_.Available()) {
+        ResetGestures();
+        return;
+    }
+    if (deadline_ >= 0 && now > deadline_)
+        ResolveGestures();
+    for (int i = 0; i < 4; ++i)
+        ProcessFinger(i, now);
+
     const bool wasPaused = live_.motionHeld;
-    bool paused = false;
-    for (int i = 0; i < 4; ++i) {
-        if (settings_.fingers[i].action == HoldMotion) {
-            ProcessFinger(i, now);
-            paused |= fingers_[i].hold == HoldMotion;
-        }
-    }
-
-    if (paused && !wasPaused) {
-        for (int i = 0; i < 4; ++i) {
-            if (settings_.fingers[i].action != HoldMotion)
-                fingers_[i] = {};
-        }
-        clicks_.clear();
-        clickTimer_.stop();
-    }
-
-    // На отсчёте выхода из паузы тоже не обрабатываем остальные пальцы.
-    // Со следующего отсчёта они заново ждут подтверждённого разгибания.
-    if (!paused && !wasPaused) {
-        for (int i = 0; i < 4; ++i) {
-            if (settings_.fingers[i].action != HoldMotion)
-                ProcessFinger(i, now);
-        }
-    }
-
+    holds_.removeIf([this](const Match& m) { return !StillHeld(m); });
     SyncHolds();
+    if (wasPaused) {
+        // A second pause finger may take over while the first is still held.
+        for (int i = 0; live_.motionHeld && i < 4; ++i) {
+            auto& f = fingers_[i];
+            if (!f.activation || f.consumed)
+                continue;
+            const int n = FindBinding(bindings_, SinglePattern(i, f.direction));
+            if (n >= 0 && bindings_[n].action["type"] == "hold_motion") {
+                Match match{n};
+                match.activations[i] = f.activation;
+                Dispatch(match);
+            }
+        }
+        for (auto& f : fingers_)
+            if (f.activation)
+                f.consumed = true;
+        return;
+    }
+
+    bool possibleCombo = false;
+    for (int n = 0; n < bindings_.size(); ++n) {
+        const auto& pattern = bindings_[n].pattern;
+        Match match{n};
+        bool complete = true, participating = false;
+        for (int i = 0; i < 4; ++i) {
+            QChar wanted = pattern[PatternPosition[i]];
+            if (wanted == AnyFinger)
+                continue;
+            const auto& f = fingers_[i];
+            if (f.direction == wanted && !f.consumed) {
+                match.activations[i] = f.activation;
+                participating = true;
+            } else {
+                complete = false;
+            }
+        }
+        if (participating && pattern.count(AnyFinger) < 3)
+            possibleCombo = true;
+        if (complete && std::none_of(pending_.begin(), pending_.end(), [&](const Match& m) {
+                return m.binding == n && m.activations == match.activations;
+            }))
+            pending_.append(match);
+    }
+    if (deadline_ < 0 && (possibleCombo || !pending_.isEmpty()))
+        deadline_ = possibleCombo ? now + Config::AssemblyMs : now;
+    if (deadline_ >= 0 && now >= deadline_)
+        ResolveGestures();
+}
+
+void Glove::ResolveGestures() {
+    deadline_ = -1;
+    auto matches = std::move(pending_);
+    pending_.clear();
+    // Consume participating poses even when the assembly produced no action.
+    for (auto& f : fingers_)
+        if (f.activation)
+            f.consumed = true;
+    if (matches.isEmpty())
+        return;
+    std::stable_sort(matches.begin(), matches.end(), [&](const Match& a, const Match& b) {
+        const auto freeA = bindings_[a.binding].pattern.count(AnyFinger);
+        const auto freeB = bindings_[b.binding].pattern.count(AnyFinger);
+        if (freeA != freeB)
+            return freeA < freeB;
+        if (freeA < 3)
+            return a.binding < b.binding;
+        return bindings_[a.binding].action["type"] == "hold_motion" &&
+               bindings_[b.binding].action["type"] != "hold_motion";
+    });
+    if (bindings_[matches.front().binding].pattern.count(AnyFinger) < 3)
+        matches.resize(1);
+    for (const auto& m : matches) {
+        if (!live_.motionHeld || bindings_[m.binding].action["type"] == "hold_motion")
+            Dispatch(m);
+    }
     RunClicks();
 }
 
-void Glove::ProcessFinger(int index, qint64 now) {
-    auto& filter = fingers_[index];
-    const auto& finger = settings_.fingers[index];
-    const auto& tuning = settings_.tuning;
-    const double bend = BendPercent(live_.raw[index], finger);
-
-    // BendPercent возвращает -1 при ошибке ADC или незаданной калибровке.
-    if (finger.action == None || bend < 0) {
-        ResetFinger(index);
+void Glove::Dispatch(const Match& match) {
+    const auto& b = bindings_[match.binding];
+    const auto& action = b.action;
+    const auto type = action["type"].toString();
+    if (type == "command") {
+        auto* process = new QProcess(this);
+        connect(process,
+                &QProcess::errorOccurred,
+                this,
+                [this, process, name = b.name](QProcess::ProcessError e) {
+                    error_ = name + ": " + process->errorString();
+                    if (e == QProcess::FailedToStart)
+                        process->deleteLater();
+                });
+        connect(process,
+                &QProcess::finished,
+                this,
+                [this, process, name = b.name](int code, QProcess::ExitStatus) {
+                    if (code)
+                        error_ = name + QString(": код завершения %1").arg(code);
+                    process->deleteLater();
+                });
+        process->setStandardOutputFile(QProcess::nullDevice());
+        process->setStandardErrorFile(QProcess::nullDevice());
+        process->start(action["program"].toString(), action["args"].toVariant().toStringList());
         return;
     }
-
-    // Пропуск samples не подтверждает удержание. При коротком разрыве
-    // сохраняем защёлкнутую фазу, но заново собираем медиану и выдержку.
-    if (filter.previousAt >= 0 && now - filter.previousAt > tuning.maxGapMs) {
-        filter.values.clear();
-        filter.candidateAt = -1;
-    }
-    filter.previousAt = now;
-
-    filter.values.push_back(bend);
-    const auto window = static_cast<std::size_t>(tuning.medianWindow);
-    if (filter.values.size() > window)
-        filter.values.pop_front();
-    if (filter.values.size() < window)
-        return;
-
-    auto sorted = filter.values;
-    std::sort(sorted.begin(), sorted.end());
-    const double median = sorted[window / 2];
-
-    // У готового пальца ждём сгиб >=70%, у остальных — разгибание <=40%.
-    // Для разгибания проверяем и raw: короткий высокий выброс не перевооружит жест.
-    const bool pressing = filter.armed;
-    const bool candidate =
-        pressing ? median >= PressThreshold : median <= ReleaseThreshold && bend <= ReleaseThreshold;
-    if (!candidate) {
-        filter.candidateAt = -1;
+    if (type == "hold_motion" || type == "hold_scroll" || (type == "hold_button" && StillHeld(match))) {
+        if (!StillHeld(match))
+            return;
+        if (type == "hold_motion") {
+            holds_.removeIf([this](const Match& held) {
+                return bindings_[held.binding].action["type"] != "hold_motion";
+            });
+            clicks_.clear();
+            clickTimer_.stop();
+        }
+        holds_.append(match);
+        SyncHolds();
         return;
     }
-
-    if (filter.candidateAt < 0)
-        filter.candidateAt = now;
-    const bool buttonHold = finger.action == LeftClick || finger.action == RightClick;
-    const int pressMs = buttonHold ? tuning.holdPressMs : tuning.pressMs;
-    const int confirmationMs = pressing ? pressMs : tuning.releaseMs;
-    if (now - filter.candidateAt < confirmationMs)
-        return;
-
-    filter.candidateAt = -1;
-    filter.armed = !pressing;
-
-    if (finger.action == HoldMotion || buttonHold) {
-        filter.hold = pressing ? finger.action : None;
-    } else if (pressing && clicks_.size() < 16) {
-        clicks_.push_back({index, finger.action});
-    }
+    const auto key = action["button"].toString();
+    const Action button = key == "middle" ? MiddleClick : key == "right" ? RightClick : LeftClick;
+    unsigned channels = 0;
+    for (int i = 0; i < 4; ++i)
+        if (match.activations[i])
+            channels |= 1u << i;
+    if (clicks_.size() < 16)
+        clicks_.push_back({button, action["count"].toInt(1), channels});
 }
 
 void Glove::RunClicks() {
     ExpireSamples(Now());
-    if (live_.motionHeld)
+    if (live_.motionHeld || clickTimer_.isActive())
         return;
-
-    // Двойной клик отпустил бы ЛКМ посреди перетаскивания.
-    if (live_.leftHeld) {
-        clicks_.erase(std::remove_if(clicks_.begin(), clicks_.end(),
-                                     [](const Click& click) { return click.action == DoubleClick; }),
-                      clicks_.end());
-    }
-
-    if (clicks_.empty() || clickTimer_.isActive())
-        return;
-
-    // За один вызов отдаём один клик, даже если несколько пальцев
-    // подтвердили сгиб в одном отсчёте. Двойной остаётся в начале очереди.
-    auto& click = clicks_.front();
-    const auto action = click.action == DoubleClick ? LeftClick : click.action;
-    mouse_.Click(action);
-    if (!mouse_.Available()) {
-        Enable(false);
-        ResetGestures();
+    while (!clicks_.empty()) {
+        auto& click = clicks_.front();
+        const auto button = click.button;
+        if ((button == LeftClick && live_.leftHeld) || (button == RightClick && live_.rightHeld)) {
+            clicks_.pop_front();
+            continue;
+        }
+        mouse_.Click(button);
+        if (!mouse_.Available()) {
+            Enable(false);
+            ResetGestures();
+            return;
+        }
+        if (--click.remaining == 0)
+            clicks_.pop_front();
+        clickTimer_.start(Config::ClickIntervalMs);
+        emit Clicked(button);
         return;
     }
-
-    if (click.action == DoubleClick && !click.second)
-        click.second = true;
-    else
-        clicks_.pop_front();
-
-    clickTimer_.start(ClickIntervalMs);
-    emit Clicked(action);
 }

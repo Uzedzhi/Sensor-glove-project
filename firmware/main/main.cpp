@@ -2,6 +2,7 @@
 #include <array>
 #include <cstdint>
 
+#include "driver/gpio.h"
 #include "driver/i2c_master.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -10,6 +11,10 @@
 #include "sdkconfig.h"
 
 #include "flex_sensors.hpp"
+#include "../../common/radio_protocol.hpp"
+#if CONFIG_BT_NIMBLE_ENABLED
+#include "wireless.hpp"
+#endif
 
 namespace {
 using u8 = std::uint8_t;
@@ -37,6 +42,38 @@ constexpr u8 Ndof = 0x0C;
 constexpr TickType_t TicksForMs(unsigned ms) {
     return (static_cast<std::uint64_t>(ms) * configTICK_RATE_HZ + 999) / 1000;
 }
+
+class SleepButton {
+public:
+    void Begin() {
+        // Кнопка без фиксации между D10 и GND, отпущенный вход подтянут к питанию.
+        gpio_config_t config{};
+        config.pin_bit_mask = 1ULL << Pin;
+        config.mode = GPIO_MODE_INPUT;
+        config.pull_up_en = GPIO_PULLUP_ENABLE;
+        gpio_config(&config);
+        stable_ = raw_ = gpio_get_level(Pin);
+    }
+
+    bool Pressed() {
+        const int level = gpio_get_level(Pin);
+        const auto now = esp_timer_get_time();
+        if (level != raw_) {
+            raw_ = level;
+            changedAt_ = now;
+        }
+        if (raw_ == stable_ || now - changedAt_ < 30000)
+            return false;
+
+        stable_ = raw_;
+        return stable_ == 0;
+    }
+
+private:
+    static constexpr auto Pin = GPIO_NUM_10;
+    int raw_ = 1, stable_ = 1;
+    std::int64_t changedAt_ = 0;
+};
 
 // Порядок кватерниона — W/X/Y/Z, калибровки — SYS/GYR/ACC/MAG.
 struct BnoSample {
@@ -113,6 +150,10 @@ public:
     }
 
     bool Initialize() {
+        // После отдельного сброса ESP датчик может всё ещё спать.
+        if (!NormalPower())
+            return false;
+
         // 1. Переключаем датчик в CONFIG и выполняем soft reset.
         if (!Write(Page, 0) || !Write(Mode, 0))
             return false;
@@ -141,7 +182,30 @@ public:
             return false;
         vTaskDelay(TicksForMs(20));
 
-        // 4. Запускаем fusion и ждём реального статуса работы, а не только MODE.
+        return StartFusion();
+    }
+
+    bool Suspend() {
+        if (!Write(Mode, 0))
+            return false;
+        vTaskDelay(TicksForMs(30)); // Дождаться CONFIGMODE перед сменой питания.
+        return Write(Power, 0x02);
+    }
+
+    bool Resume() {
+        return NormalPower() && StartFusion();
+    }
+
+private:
+    bool NormalPower() {
+        if (!Write(Power, 0))
+            return false;
+        vTaskDelay(TicksForMs(30));
+        return true;
+    }
+
+    bool StartFusion() {
+        // Ждём реального статуса fusion как при загрузке, так и после сна.
         if (!Write(Mode, Ndof))
             return false;
         const auto fusion = esp_timer_get_time();
@@ -177,8 +241,8 @@ public:
         return result;
     }
 
-    bool ReadAndLog() {
-        BnoSample sample;
+public:
+    bool ReadOrientation(BnoSample& sample) {
         const auto result = ReadSample(sample);
 
         // Первые samples fusion могут быть нулевыми; их ещё нельзя использовать.
@@ -191,19 +255,6 @@ public:
             return false;
         }
 
-        // Текстовый формат сохраняется: его читает Qt-приложение и USB-monitor.
-        const auto& q = sample.quaternion;
-        const auto& c = sample.calibration;
-        ESP_LOGI(Tag,
-                 "Quaternion W=%.4f X=%.4f Y=%.4f Z=%.4f | Cal SYS=%u GYR=%u ACC=%u MAG=%u",
-                 q[0],
-                 q[1],
-                 q[2],
-                 q[3],
-                 c[0],
-                 c[1],
-                 c[2],
-                 c[3]);
         return true;
     }
 
@@ -230,6 +281,43 @@ private:
     i2c_master_dev_handle_t device_ = nullptr;
     std::int64_t lastError_ = -1000000;
 };
+
+struct Measurement {
+    std::int64_t atUs;
+    BnoSample bno;
+    std::array<int, 4> flex;
+    bool orientationValid;
+};
+
+Measurement Measure(Bno055& sensor, FlexSensors& flex, bool orientationEnabled = true) {
+    const auto atUs = esp_timer_get_time();
+    BnoSample bno;
+    const bool valid = orientationEnabled && sensor.ReadOrientation(bno);
+    return {atUs, bno, flex.Read(), valid};
+}
+
+[[maybe_unused]] Radio::Frame RadioFrame(const Measurement& measurement) {
+    Radio::Measurement sample;
+    sample.timeMs = measurement.atUs / 1000;
+    sample.orientation = measurement.orientationValid;
+    sample.flex = measurement.flex;
+    for (int i = 0; i < 4; ++i) {
+        sample.quaternion[i] = static_cast<std::int16_t>(measurement.bno.quaternion[i] * 16384);
+        sample.calibration = (sample.calibration << 2) | measurement.bno.calibration[i];
+    }
+    return Radio::Encode(sample);
+}
+
+void LogMeasurement(const Measurement& measurement) {
+    if (measurement.orientationValid) {
+        const auto& q = measurement.bno.quaternion;
+        const auto& c = measurement.bno.calibration;
+        ESP_LOGI(Tag,
+                 "Quaternion W=%.4f X=%.4f Y=%.4f Z=%.4f | Cal SYS=%u GYR=%u ACC=%u MAG=%u",
+                 q[0], q[1], q[2], q[3], c[0], c[1], c[2], c[3]);
+    }
+    FlexSensors::Log(measurement.flex);
+}
 
 // Диагностика цикла: частота по времени начала samples, стоимость чтения
 // вместе с логами и число пропущенных сроков. Record вызывается перед Report.
@@ -265,14 +353,6 @@ struct TimingStats {
     }
 };
 
-void WaitForNextPoll(TickType_t& lastWake, TickType_t period, TimingStats& timing) {
-    const auto now = xTaskGetTickCount();
-    if (now - lastWake >= period) {
-        ++timing.overruns;
-        lastWake = now; // Не догонять пропущенные samples серией быстрых чтений.
-    }
-    xTaskDelayUntil(&lastWake, period);
-}
 } // namespace
 
 extern "C" void app_main() {
@@ -290,18 +370,52 @@ extern "C" void app_main() {
 
     FlexSensors flex;
     flex.Begin();
+    SleepButton button;
+    button.Begin();
+    bool orientationEnabled = true;
+
+    #if CONFIG_BT_NIMBLE_ENABLED
+    Wireless::Begin();
+    #endif
 
     // Основной цикл — один sample каждые 10 мс при исходной настройке.
     TimingStats timing;
-    auto lastWake = xTaskGetTickCount();
     constexpr auto period = TicksForMs(CONFIG_BNO055_OUTPUT_INTERVAL_MS);
+    auto lastPoll = xTaskGetTickCount() - period;
 
     while (true) {
-        const auto start = esp_timer_get_time();
-        const bool valid = sensor.ReadAndLog();
-        flex.ReadAndLog();
-        timing.Record(start, esp_timer_get_time(), valid);
+        if (button.Pressed()) {
+            if (orientationEnabled && sensor.Suspend()) {
+                orientationEnabled = false;
+                ESP_LOGI(Tag, "BNO055 suspended");
+            } else {
+                // Если вход в сон прервался в CONFIGMODE, тоже восстанавливаем NDOF.
+                orientationEnabled = sensor.Resume();
+                if (!orientationEnabled)
+                    ESP_LOGW(Tag, "Orientation paused; press the button to retry");
+            }
+        }
+
+        // Даже при редкой телеметрии проверяем кнопку каждые 10 мс.
+        auto now = xTaskGetTickCount();
+        const auto elapsed = now - lastPoll;
+        if (elapsed < period) {
+            xTaskDelayUntil(&now, std::min(period - elapsed, TicksForMs(10)));
+            continue;
+        }
+        lastPoll = now;
+        const auto measurement = Measure(sensor, flex, orientationEnabled);
+        #if CONFIG_BT_NIMBLE_ENABLED
+        if (Wireless::Active())
+            Wireless::Publish(RadioFrame(measurement));
+        else
+        #endif
+            LogMeasurement(measurement);
+        timing.Record(measurement.atUs, esp_timer_get_time(), measurement.orientationValid);
         timing.ReportIfDue();
-        WaitForNextPoll(lastWake, period, timing);
+        if (xTaskGetTickCount() - lastPoll >= period) {
+            ++timing.overruns;
+            lastPoll = xTaskGetTickCount(); // Пропускаем срок вместо серии быстрых чтений.
+        }
     }
 }

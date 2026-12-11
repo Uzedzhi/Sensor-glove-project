@@ -21,10 +21,14 @@ public:
     QString Error() const { return error_; }
 
     QPoint Move(QPointF delta);
+    int Scroll(double cursorY);
     void SetButton(Action action, bool pressed);
     void Click(Action action);
 
-    void Reset() { remainder_ = {}; }
+    void Reset() {
+        remainder_ = {};
+        wheelRemainder_ = 0;
+    }
 
 private:
     void Emit(unsigned short type, unsigned short code, int value);
@@ -36,4 +40,5 @@ private:
     // uinput принимает целые шаги. Дробь переносим в следующее движение,
     // иначе маленькие медленные повороты постоянно округлялись бы до нуля.
     QPointF remainder_;
+    double wheelRemainder_ = 0;
 };

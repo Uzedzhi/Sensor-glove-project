@@ -1,19 +1,27 @@
 #include "application.hpp"
+#include "wireless_link.hpp"
 
-#include <algorithm>
 #include <utility>
 
 #include <QAction>
+#include <QJsonDocument>
+#include <QJsonArray>
+#include <QInputDialog>
 #include <QApplication>
 #include <QCheckBox>
 #include <QCloseEvent>
 #include <QComboBox>
 #include <QDoubleSpinBox>
+#include <QFormLayout>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QRegularExpressionValidator>
 #include <QHeaderView>
 #include <QLabel>
+#include <QLineEdit>
 #include <QMenu>
 #include <QMenuBar>
-#include <QPainter>
+#include <QMessageBox>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSpinBox>
@@ -52,9 +60,15 @@ QTableWidget* Table(const QString& name, const QStringList& headings, int rows) 
 }
 } // namespace
 
-Application::Application(QString profile, bool dryRun) : profile_(std::move(profile)), glove_(dryRun, this) {
+Application::Application(QString profile, bool dryRun, Config::Mode mode)
+    : mode_(mode), profile_(std::move(profile)), glove_(dryRun, this) {
     QString error;
     const auto settings = LoadSettings(profile_, error);
+
+    if (error.isEmpty()) {
+        auto loaded = LoadOrCreateBindings(profile_, settings, error);
+        if (loaded) bindings_ = *loaded;
+    }
 
     setWindowTitle("Перчатка бесконечности");
     resize(1000, 760);
@@ -62,7 +76,7 @@ Application::Application(QString profile, bool dryRun) : profile_(std::move(prof
     auto* quit = new QAction("Выход", this);
     quit->setObjectName("quit");
     connect(quit, &QAction::triggered, this, [this] {
-        glove_.Disconnect();
+        DisconnectGlove();
         QApplication::quit();
     });
     menuBar()->addAction(quit);
@@ -92,7 +106,12 @@ Application::Application(QString profile, bool dryRun) : profile_(std::move(prof
     layout->addLayout(connectionRow);
 
     BuildFingers(layout, settings);
+    ShowBindings();
     BuildMouse(layout, settings);
+    auto* reload = new QPushButton("Обновить");
+    reload->setObjectName("reload");
+    layout->addWidget(reload);
+    connect(reload, &QPushButton::clicked, this, &Application::ReloadBindings);
 
     auto* apply = new QPushButton("Применить и сохранить");
     apply->setObjectName("apply");
@@ -110,8 +129,21 @@ Application::Application(QString profile, bool dryRun) : profile_(std::move(prof
     statusBar()->addPermanentWidget(error_);
 
     connect(open,  &QPushButton::clicked, this, &Application::ConnectGlove);
-    connect(close, &QPushButton::clicked, &glove_, &Glove::Disconnect);
+    connect(close, &QPushButton::clicked, this, &Application::DisconnectGlove);
     connect(apply, &QPushButton::clicked, this, &Application::Apply);
+
+    if (mode_ != Config::Mode::Usb) {
+        wireless_ = new WirelessLink(mode_, this);
+        connect(wireless_, &WirelessLink::PairingCodeRequested, this, &Application::AskForPairingCode);
+        connect(wireless_, &WirelessLink::ManualWifiRequested, this, &Application::ShowWifiConnection);
+        connect(wireless_, &WirelessLink::Streaming, &glove_, &Glove::SetWirelessConnected);
+        connect(wireless_, &WirelessLink::Frame, this, [this](const auto& frame) {
+            glove_.ReceiveWireless(frame, glove_.Now());
+        });
+        connect(wireless_, &WirelessLink::Status, this, [this](const auto& message) {
+            statusBar()->showMessage(message);
+        });
+    }
 
     auto* refresh = new QTimer(this);
     connect(refresh, &QTimer::timeout, this, &Application::UpdateTelemetry);
@@ -134,45 +166,130 @@ void Application::closeEvent(QCloseEvent* event) {
 
 // Порт меняется только в config.hpp. Main вызывает этот же метод при запуске.
 void Application::ConnectGlove() {
-    glove_.ConnectPort(Config::SerialPort);
+    if (wireless_)
+        wireless_->Start();
+    else
+        glove_.ConnectPort(Config::SerialPort);
     UpdateTelemetry();
 }
 
-// Действие размещено прямо рядом с калибровкой того же пальца.
-// Текущий raw остаётся внутри Glove для захвата точек и расчёта процента.
+void Application::DisconnectGlove() {
+    if (wireless_)
+        wireless_->Stop();
+    glove_.Disconnect();
+    statusBar()->clearMessage();
+}
+
+void Application::AskForPairingCode() {
+    auto* dialog = new QDialog(this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setWindowTitle("Сопряжение перчатки");
+    auto* form = new QFormLayout(dialog);
+
+    auto* code = new QLineEdit;
+    code->setEchoMode(QLineEdit::Password);
+    code->setMaxLength(6);
+    code->setValidator(new QRegularExpressionValidator(QRegularExpression("[0-9]{6}"), code));
+    form->addRow("Шестизначный код ESP", code);
+
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    form->addRow(buttons);
+    auto* accept = buttons->button(QDialogButtonBox::Ok);
+    accept->setEnabled(false);
+    connect(code, &QLineEdit::textChanged, dialog, [code, accept] {
+        accept->setEnabled(code->hasAcceptableInput());
+    });
+    connect(buttons, &QDialogButtonBox::accepted, dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
+    connect(wireless_, &WirelessLink::PairingCodeCanceled, dialog, &QDialog::reject);
+    connect(dialog, &QDialog::finished, this, [this, code](int result) {
+        wireless_->SubmitPairingCode(result == QDialog::Accepted ? code->text().toInt() : -1);
+        code->clear();
+    });
+    dialog->open();
+}
+
+void Application::ShowWifiConnection(const QString& ssid, const QString& password) {
+    auto* dialog = new QMessageBox(this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setWindowTitle("Wi-Fi перчатки");
+    dialog->setTextFormat(Qt::PlainText);
+    dialog->setText(QString("Подключись к сети %1 в настройках Linux.\nПароль: %2").arg(ssid, password));
+    dialog->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
+    auto* connected = dialog->addButton("Я подключился", QMessageBox::AcceptRole);
+    dialog->addButton(QMessageBox::Cancel);
+    connect(wireless_, &WirelessLink::ManualWifiCanceled, dialog, &QMessageBox::reject);
+    connect(dialog, &QMessageBox::finished, this, [this, dialog, connected] {
+        wireless_->SubmitWifiConnection(dialog->clickedButton() == connected);
+    });
+    dialog->open();
+}
+
+// Действие, калибровка и текущее показание находятся в строке пальца.
 void Application::BuildFingers(QVBoxLayout* layout, const Settings& settings) {
-    fingers_ = Table("fingers", {"Палец", "Жест", "Сгиб", "Прямой", "Согнутый", "Изменить"}, 4);
+    fingers_ =
+        Table("fingers",
+              {"Палец", "Жест(сгиб)", "Сгиб", "Прямой", "Согнутый", "Изменить", "Жест(разг)", "Разогнутый"},
+              4);
+    fingers_->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
 
     for (int i = 0; i < 4; ++i) {
         fingers_->setItem(i, 0, new QTableWidgetItem(FingerLabels[i]));
         fingers_->setItem(i, 2, new QTableWidgetItem("—"));
-
-        actions_[i] = new QComboBox;
-        actions_[i]->addItems({"None", "ЛКМ", "ПКМ", "СКМ", "Двойной ЛКМ", "Пауза движения"});
-        actions_[i]->setToolTip("ЛКМ и ПКМ удерживаются, пока палец согнут");
-        actions_[i]->setCurrentIndex(settings.fingers[i].action);
-        fingers_->setCellWidget(i, 1, actions_[i]);
-
-        for (int point = 0; point < 2; ++point) {
-            points_[i][point] =
-                CalibrationPoint(point ? settings.fingers[i].bent : settings.fingers[i].straight);
-            fingers_->setCellWidget(i, 3 + point, points_[i][point]);
+        for (int dir = 0; dir < 2; ++dir) {
+            actions_[i][dir] = new QComboBox;
+            auto* box = actions_[i][dir];
+            fingers_->setCellWidget(i, dir ? 6 : 1, box);
+            connect(box, &QComboBox::activated, this, [this, box](int item) {
+                if (box->itemData(item).isValid()) {
+                    box->setProperty("previous", item);
+                    return;
+                }
+                const int previous = box->property("previous").toInt();
+                box->setCurrentIndex(previous);
+                auto action = box->currentData().toJsonObject();
+                if (action.isEmpty())
+                    action = {{"type", "command"}, {"program", "mpv"}, {"args", QJsonArray{}}};
+                bool ok;
+                auto data = QInputDialog::getMultiLineText(this,
+                                                           "Действие жеста",
+                                                           "Действие в JSON",
+                                                           QString::fromUtf8(QJsonDocument(action).toJson()),
+                                                           &ok);
+                if (!ok)
+                    return;
+                action = QJsonDocument::fromJson(data.toUtf8()).object();
+                if (!ValidAction(action)) {
+                    statusBar()->showMessage("Проверьте тип действия и параметры JSON.");
+                    return;
+                }
+                int selected = box->findData(action);
+                if (selected < 0) {
+                    selected = box->count() - 1;
+                    box->insertItem(selected, action["program"].toString("Своё действие"), action);
+                }
+                box->setCurrentIndex(selected);
+                box->setProperty("previous", selected);
+            });
+        }
+        const auto& finger = settings.fingers[i];
+        const int values[] = {finger.straight, finger.bent, finger.extended};
+        const int columns[] = {3, 4, 7};
+        for (int point = 0; point < 3; ++point) {
+            points_[i][point] = CalibrationPoint(values[point]);
+            fingers_->setCellWidget(i, columns[point], points_[i][point]);
         }
 
-        // П — прямой палец, С — согнутый, × — очистить обе точки.
         auto* buttons = new QWidget;
         auto* row = new QHBoxLayout(buttons);
         row->setContentsMargins(0, 0, 0, 0);
 
         for (int point = 0; point < 3; ++point) {
-            auto* button = new QPushButton(QStringList{"П", "С", "×"}[point]);
+            auto* button = new QPushButton(QStringList{"П", "С", "Р"}[point]);
             row->addWidget(button);
             connect(button, &QPushButton::clicked, this, [this, i, point] {
                 const auto& live = glove_.State();
-                if (point == 2) {
-                    points_[i][0]->setValue(-1);
-                    points_[i][1]->setValue(-1);
-                } else if (glove_.HasFreshFlex() && live.raw[i] >= 0) {
+                if (glove_.HasFreshFlex() && live.raw[i] >= 0) {
                     points_[i][point]->setValue(live.raw[i]);
                 }
             });
@@ -181,6 +298,51 @@ void Application::BuildFingers(QVBoxLayout* layout, const Settings& settings) {
     }
 
     layout->addWidget(fingers_);
+}
+
+void Application::ShowBindings() {
+    const QStringList labels{"Нет", "ЛКМ", "ПКМ", "СКМ", "Двойной ЛКМ", "Пауза движения"};
+    for (int i = 0; i < 4; ++i) {
+        for (int dir = 0; dir < 2; ++dir) {
+            auto* box = actions_[i][dir];
+            box->clear();
+            for (int j = 0; j < labels.size(); ++j)
+                box->addItem(labels[j], MouseAction(j));
+            auto triple = MouseAction(DoubleClick);
+            triple["count"] = 3;
+            box->addItem("Тройной ЛКМ", triple);
+            box->addItem("Прокрутка", QJsonObject{{"type", "hold_scroll"}});
+            int index = FindBinding(bindings_, SinglePattern(i, dir ? Extend : Bend));
+            if (index >= 0) {
+                const auto& b = bindings_[index];
+                int item = box->findData(b.action);
+                if (item < 0) {
+                    item = box->count();
+                    box->addItem(b.name, b.action);
+                }
+                box->setCurrentIndex(item);
+                box->setToolTip(QString::fromUtf8(QJsonDocument(b.action).toJson(QJsonDocument::Compact)));
+            } else
+                box->setToolTip({});
+            box->setProperty("previous", box->currentIndex());
+            box->addItem("Своё действие…");
+        }
+    }
+}
+
+void Application::ReloadBindings() {
+    QString error;
+    auto loaded = ReadBindings(BindingsPath(profile_), error);
+    if (!loaded) {
+        statusBar()->showMessage(error);
+        return;
+    }
+    bindings_ = *loaded;
+    ShowBindings();
+    auto settings = glove_.GetSettings();
+    settings.bindings = bindings_;
+    glove_.Apply(settings);
+    statusBar()->showMessage("Жесты обновлены.");
 }
 
 void Application::BuildMouse(QVBoxLayout* layout, const Settings& settings) {
@@ -222,10 +384,6 @@ void Application::BuildMouse(QVBoxLayout* layout, const Settings& settings) {
     telemetry_->setObjectName("telemetry");
     telemetry_->setTextInteractionFlags(Qt::TextSelectableByMouse);
     layout->addWidget(telemetry_);
-
-    preview_ = new QLabel;
-    preview_->setMinimumHeight(120);
-    layout->addWidget(preview_);
 }
 
 // Поля скрытых параметров здесь не читаются: Settings берёт их из config.hpp.
@@ -243,22 +401,62 @@ Settings Application::ReadSettings() const {
         auto& finger = settings.fingers[i];
         finger.straight = points_[i][0]->value();
         finger.bent = points_[i][1]->value();
-        finger.action = Action(actions_[i]->currentIndex());
+        finger.extended = points_[i][2]->value();
     }
 
+    settings.bindings = bindings_;
     return settings;
 }
 
 void Application::Apply() {
-    const auto settings = ReadSettings();
+    auto settings = ReadSettings();
     QString error;
-
-    // Ошибка записи оставляет введённые поля и действующие настройки прежними.
+    const auto path = BindingsPath(profile_);
+    auto merged = ReadBindings(path, error);
+    if (!merged) {
+        statusBar()->showMessage(error);
+        return;
+    }
+    const auto disk = *merged;
+    for (int i = 0; i < 4; ++i) {
+        const auto& f = settings.fingers[i];
+        if (f.extended >= 0 && f.straight >= 0 &&
+            (f.extended == f.straight ||
+             (f.bent >= 0 && (f.bent - f.straight) * (f.extended - f.straight) >= 0))) {
+            statusBar()->showMessage(FingerLabels[i] + ": проверьте три точки калибровки");
+            return;
+        }
+        for (int dir = 0; dir < 2; ++dir) {
+            const auto pattern = SinglePattern(i, dir ? Extend : Bend);
+            const int old = FindBinding(bindings_, pattern);
+            const int current = FindBinding(*merged, pattern);
+            const auto selected = actions_[i][dir]->currentData().toJsonObject();
+            if (selected == (old >= 0 ? bindings_[old].action : QJsonObject{}))
+                continue;
+            if ((old < 0) != (current < 0) || (old >= 0 && !(bindings_[old] == merged->at(current)))) {
+                statusBar()->showMessage("Назначение изменено в файле. Нажмите «Обновить».");
+                return;
+            }
+            if (selected.isEmpty())
+                merged->removeAt(current);
+            else if (current >= 0)
+                (*merged)[current].action = selected;
+            else
+                merged->append({FingerLabels[i] + (dir ? " (разгиб)" : " (сгиб)"), pattern, selected});
+        }
+    }
     if (!SaveSettings(profile_, settings, error)) {
         statusBar()->showMessage(error);
         return;
     }
-
+    if (*merged != disk && !WriteBindings(path, *merged, error)) {
+        glove_.Apply(settings);
+        statusBar()->showMessage("Калибровка сохранена. " + error);
+        return;
+    }
+    bindings_ = *merged;
+    settings.bindings = bindings_;
+    ShowBindings();
     glove_.Apply(settings);
     statusBar()->showMessage("Настройки сохранены и применены.");
 }
@@ -274,16 +472,11 @@ void Application::UpdateTelemetry() {
         QStringList readings;
         if (live.enabled && live.motionHeld)
             readings << "Движение приостановлено жестом";
+        else if (live.enabled && live.scrolling)
+            readings << "Вертикальная прокрутка";
 
-        const auto& rotation = live.rotation;
         const auto& angles = live.angles;
         const auto& calibration = live.calibration;
-
-        readings << QString("W/X/Y/Z: %1 / %2 / %3 / %4")
-                        .arg(rotation.scalar(), 0, 'f', 4)
-                        .arg(rotation.x(), 0, 'f', 4)
-                        .arg(rotation.y(), 0, 'f', 4)
-                        .arg(rotation.z(), 0, 'f', 4);
 
         readings << QString("Yaw/Pitch/Roll: %1 / %2 / %3 °")
                         .arg(angles.x(), 0, 'f', 1)
@@ -296,32 +489,14 @@ void Application::UpdateTelemetry() {
                         .arg(calibration[2])
                         .arg(calibration[3]);
 
-        readings
-            << QString("Смещение preview: %1 / %2 (масштаб 1:3)").arg(live.total.x()).arg(live.total.y());
-
         telemetry_->setText(readings.join('\n'));
     }
 
-    // Preview — накопленное относительное движение с ограничением только рисунка.
-    QPixmap image(440, 120);
-    image.fill(palette().base().color());
-    QPainter painter(&image);
-    painter.setPen(palette().mid().color());
-    painter.drawLine(0, 60, 440, 60);
-    painter.drawLine(220, 0, 220, 120);
-
-    const int x = 220 + std::clamp(live.total.x() / 3, -215, 215);
-    const int y = 60 + std::clamp(live.total.y() / 3, -55, 55);
-    painter.setPen(Qt::blue);
-    painter.drawEllipse(QPoint(x, y), 4, 4);
-    painter.end();
-    preview_->setPixmap(image);
-
-    // Текущий raw нужен для вычисления процента, но отдельной колонки больше нет.
     const bool freshFlex = glove_.HasFreshFlex();
     for (int i = 0; i < 4; ++i) {
         const auto& finger = glove_.GetSettings().fingers[i];
-        const double bend = freshFlex ? BendPercent(live.raw[i], finger) : -1;
-        fingers_->item(i, 2)->setText(bend < 0 ? "—" : QString::number(bend, 'f', 1));
+        const int raw = freshFlex ? live.raw[i] : -1;
+        const auto bend = BendPercent(raw, finger);
+        fingers_->item(i, 2)->setText(bend ? QString::number(*bend, 'f', 1) : "—");
     }
 }

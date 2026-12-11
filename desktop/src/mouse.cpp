@@ -31,13 +31,13 @@ bool Mouse::Open() {
         return false;
     }
 
-    // Объявляем возможности виртуальной мыши: X/Y и три кнопки.
+    // Виртуальная мышь передаёт движение, колесо и три кнопки.
     bool ok = true;
     for (int type : {EV_KEY, EV_REL})
         ok &= ioctl(fd_, UI_SET_EVBIT, type) == 0;
     for (int key : {BTN_LEFT, BTN_RIGHT, BTN_MIDDLE})
         ok &= ioctl(fd_, UI_SET_KEYBIT, key) == 0;
-    for (int axis : {REL_X, REL_Y})
+    for (int axis : {REL_X, REL_Y, REL_WHEEL})
         ok &= ioctl(fd_, UI_SET_RELBIT, axis) == 0;
 
     uinput_setup setup{};
@@ -86,6 +86,18 @@ QPoint Mouse::Move(QPointF delta) {
     }
 
     return step;
+}
+
+int Mouse::Scroll(double cursorY) {
+    // Вверх у курсора — отрицательный Y, у колеса — положительный шаг.
+    wheelRemainder_ -= cursorY / Config::CursorUnitsPerWheelStep;
+    const int steps = static_cast<int>(wheelRemainder_);
+    wheelRemainder_ -= steps;
+    if (steps) {
+        Emit(EV_REL, REL_WHEEL, steps);
+        Emit(EV_SYN, SYN_REPORT, 0);
+    }
+    return steps;
 }
 
 void Mouse::SetButton(Action action, bool pressed) {

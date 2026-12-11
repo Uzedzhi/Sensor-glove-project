@@ -16,13 +16,13 @@ bool Calibrated(const Finger& finger) {
 }
 
 // Формула работает и для делителя, у которого raw уменьшается при сгибании.
-// Неизвестное измерение / отсутствие калибровки обозначаем -1, а не нулевым сгибом.
-double BendPercent(int raw, const Finger& finger) {
+// За точкой «Прямой» в сторону разгибания процент становится отрицательным.
+std::optional<double> BendPercent(int raw, const Finger& finger) {
     if (raw < 0 || !Calibrated(finger))
-        return -1;
+        return std::nullopt;
 
     const double fraction = double(raw - finger.straight) / (finger.bent - finger.straight);
-    return 100 * std::clamp(fraction, 0.0, 1.0);
+    return 100 * std::min(fraction, 1.0);
 }
 
 QString ProfilePath() {
@@ -73,6 +73,7 @@ Settings LoadSettings(const QString& path, QString& error) {
 
         finger.straight = points["straight_raw"].toInt(-1);
         finger.bent = points["bent_raw"].toInt(-1);
+        finger.extended = points["extended_raw"].toInt(-1);
         finger.action = action < 0 ? None : Action(action);
     }
 
@@ -105,12 +106,14 @@ bool SaveSettings(const QString& path, const Settings& settings, QString& error)
         QJsonObject points;
         points["straight_raw"] = finger.straight < 0 ? QJsonValue() : QJsonValue(finger.straight);
         points["bent_raw"] = finger.bent < 0 ? QJsonValue() : QJsonValue(finger.bent);
+        points["extended_raw"] = finger.extended < 0 ? QJsonValue() : QJsonValue(finger.extended);
         flex[FingerNames[i]] = points;
         gestures[FingerNames[i] + "_bend"] = ActionNames[finger.action];
     }
 
     json["flex"] = flex;
-    json["gestures"] = gestures;
+    if (!settings.bindings) // Legacy profile writer for standalone callers.
+        json["gestures"] = gestures;
 
     // QSaveFile заменяет старый файл только после успешного commit.
     // При ошибке записи окно оставляет действующие настройки прежними.
@@ -125,4 +128,23 @@ bool SaveSettings(const QString& path, const Settings& settings, QString& error)
 
     error.clear();
     return true;
+}
+
+std::optional<Bindings> LoadOrCreateBindings(const QString& profile, const Settings& legacy, QString& error) {
+    const auto path = BindingsPath(profile);
+    if (QFileInfo::exists(path))
+        return ReadBindings(path, error);
+
+    Q_INIT_RESOURCE(gesture_defaults);
+    auto result = ReadBindings(":/gestures.json", error);
+    if (!result)
+        return {};
+    for (int i = 0; i < 4; ++i) {
+        const auto action = MouseAction(legacy.fingers[i].action);
+        if (!action.isEmpty())
+            result->append({FingerLabels[i] + " (сгиб)", SinglePattern(i, Bend), action});
+    }
+    if (!WriteBindings(path, *result, error))
+        return {};
+    return result;
 }

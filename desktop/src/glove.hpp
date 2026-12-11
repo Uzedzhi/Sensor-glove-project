@@ -44,6 +44,7 @@ struct Live {
 
     bool enabled = false;
     bool motionHeld = false;
+    bool scrolling = false;
     bool leftHeld = false;
     bool rightHeld = false;
     QPoint total;
@@ -59,6 +60,8 @@ public:
 
     void ConnectPort(const QString& path);
     void Disconnect();
+    void SetWirelessConnected(bool connected);
+    bool ReceiveWireless(const QByteArray& frame, qint64 now);
     void Apply(const Settings& settings);
     bool Enable(bool enabled);
     void Recenter();
@@ -73,7 +76,7 @@ public:
 
     qint64 Now() const { return clock_.elapsed(); }
 
-    bool Connected() const { return serial_.isOpen(); }
+    bool Connected() const { return serial_.isOpen() || wirelessConnected_; }
 
     bool HasFreshOrientation() const;
     bool HasFreshFlex() const;
@@ -90,26 +93,35 @@ private:
     void ResetInput();
     void ResetMotion();
     void SyncHolds();
-    void ResetFinger(int index);
+    void ResolveGestures();
     void ResetGestures();
     void ProcessFlex(qint64 now);
     void ProcessFinger(int index, qint64 now);
     void RunClicks();
 
-    // На старте сначала ждём разгибание. После сгиба снова ждём разгибание:
-    // один и тот же false описывает оба случая без отдельного состояния для UI.
     struct Filter {
-        std::deque<double> values;
+        std::deque<int> values;
         qint64 previousAt = -1;
         qint64 candidateAt = -1;
+        QChar candidate, direction;
         bool armed = false;
-        Action hold = None;
+        quint64 activation = 0;
+        bool consumed = false;
     };
-
+    struct Match {
+        int binding;
+        std::array<quint64, 4> activations{};
+    };
+    bool StillHeld(const Match& match) const;
+    void Dispatch(const Match& match);
+    Bindings bindings_;
+    QVector<Match> pending_, holds_;
+    qint64 deadline_ = -1;
+    quint64 sequence_ = 0;
     struct Click {
-        int finger;
-        Action action;
-        bool second = false;
+        Action button;
+        int remaining;
+        unsigned channels;
     };
 
     Settings settings_;
@@ -123,6 +135,11 @@ private:
     QString wantedPort_;
     QString error_;
     qint64 retryAt_ = 0;
+
+    bool wirelessConnected_ = false;
+    std::optional<quint16> wirelessTime_;
+    qint64 wirelessDeviceMs_ = 0;
+    qint64 lastWirelessAt_ = -1;
 
     std::optional<QQuaternion> reference_;
     std::optional<QQuaternion> previous_;

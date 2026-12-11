@@ -6,12 +6,13 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets SerialPort)
+find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets SerialPort Bluetooth Network DBus)
 
 # Приём данных, расчёт и системный ввод отделены от виджетов окна.
-add_library(glove-core src/settings.cpp src/glove.cpp src/mouse.cpp)
+add_library(glove-core src/bindings.cpp src/settings.cpp src/glove.cpp src/mouse.cpp src/wireless_link.cpp src/lan_link.cpp src/pairing_agent.cpp src/wifi_client.cpp)
+qt_add_resources(glove-core "gesture_defaults" PREFIX "/" FILES gestures.json)
 target_include_directories(glove-core PUBLIC src)
-target_link_libraries(glove-core PUBLIC Qt6::Gui Qt6::SerialPort)
+target_link_libraries(glove-core PUBLIC Qt6::Gui Qt6::SerialPort Qt6::Bluetooth Qt6::Network Qt6::DBus)
 target_compile_options(glove-core PRIVATE -Wall -Wextra -Wpedantic)
 
 add_executable(glove-workbench src/main.cpp src/application.cpp)

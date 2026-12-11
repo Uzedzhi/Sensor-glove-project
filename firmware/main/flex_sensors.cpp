@@ -64,8 +64,7 @@ std::array<int, 4> FlexSensors::Read() {
     return values;
 }
 
-void FlexSensors::ReadAndLog() {
-    const auto values = Read();
+void FlexSensors::Log(const std::array<int, 4>& values) {
     char text[4][12];
     for (unsigned i = 0; i < 4; ++i) {
         if (values[i] < 0)
